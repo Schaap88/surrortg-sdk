@@ -8,6 +8,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from dataclasses import asdict
 
+from .drive_calibration import (
+    CalibrationCalculationError, DRIVE_INPUTS, IDENTITY, calibrated_drive,
+)
+
 from surrortg.device_identity import parse_device_identity_payload
 from surrortg.power_telemetry import parse_power_status_payload
 
@@ -22,13 +26,27 @@ class BackendStatus:
 class Backend:
     """Minimal implementation-neutral Robot backend contract."""
 
+    supports_drive_calibration = False
+
     def __init__(self, robot_id: str, seat: int):
         self.robot_id = robot_id
         self.seat = seat
         self._status = BackendStatus()
+        self.drive_calibration = IDENTITY
+        self.drive_trim = None
 
     async def apply_configuration(self, runtime_config: dict) -> None:
         self.runtime_config = dict(runtime_config)
+
+    @property
+    def drive_values(self):
+        return (*self.drive_trim, self.drive_calibration[2]) if self.drive_trim is not None else self.drive_calibration
+
+    def drive_targets(self, x, y):
+        try:
+            return calibrated_drive(x, y, self.drive_values)
+        except Exception as error:
+            raise CalibrationCalculationError("Drive calibration calculation failed") from error
 
     async def start(self) -> None:
         pass
@@ -62,6 +80,8 @@ class TcpRobotBackend(Backend):
     deliberately transport-level: a drained STOP frame is success, not proof
     that physical actuators reached neutral.
     """
+
+    supports_drive_calibration = True
 
     PING = bytes((200, 0))
     STOP = bytes((0xFF, 0))
@@ -163,11 +183,14 @@ class TcpRobotBackend(Backend):
         try:
             input_id = control["id"]
             command = control["command"]
-            if input_id in {"joystick_main", "drive_joystick"}:
+            if input_id in DRIVE_INPUTS:
                 frames = (
                     self._frame(3, command["x"], "steering"),
                     self._frame(1, command["y"], "throttle"),
                 )
+                if self.drive_values != IDENTITY:
+                    throttle, steering = self.drive_targets(command["x"], command["y"])
+                    frames = (bytes((3, 100 + steering)), bytes((1, 100 + throttle)))
                 now = time.monotonic()
                 if now - self._last_control_diagnostic >= self.CONTROL_DIAGNOSTIC_INTERVAL:
                     logging.info(
@@ -361,6 +384,7 @@ class TcpRobotBackend(Backend):
             return False
 
     async def _connection_lost(self, message):
+        self.drive_trim = None
         await self._close_endpoint()
         await self._set_status(
             False,

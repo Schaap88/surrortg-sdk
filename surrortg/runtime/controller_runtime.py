@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from .backend import BackendStatus, TcpRobotBackend
 from .backend_registry import BackendRegistry
 from .simulated_world import SimulatedWorld
+from .drive_calibration import LEFT, RIGHT, CalibrationCalculationError, parse_calibration, valid_sides
 
 PROTOCOL_VERSION = "2.0"
 CONFIGURE = "controller.configure"
@@ -83,6 +84,10 @@ class ControllerRuntime:
             return True
         if message.event == NEUTRALIZE:
             return await self.neutralize(message.payload)
+        if message.event == "robot.drive_trim":
+            if message.src != "gameEngine" or message.dst != self.controller_id:
+                return False
+            return await self.apply_drive_trim(message.payload)
         if message.event == CONFIRM_READINESS:
             return await self.confirm_readiness(message.payload)
         return False
@@ -98,7 +103,22 @@ class ControllerRuntime:
             robot_id = self.robot_id_for_seat(seat)
             if robot_id is None:
                 return False
-            applied = await self.robots[robot_id]["backend"].apply_control(payload)
+            robot = self.robots[robot_id]
+            backend = robot["backend"]
+            if robot.get("calibration_fault"):
+                command = payload.get("command")
+                if isinstance(command, dict) and command and all(
+                    type(value) in (float, int) and value == 0 for value in command.values()
+                ):
+                    return await self._neutralize_backend(backend, reason="refused_robot_stop") == "succeeded"
+                return False
+            try:
+                applied = await backend.apply_control(payload)
+            except CalibrationCalculationError:
+                robot["calibration_fault"] = True
+                await self._neutralize_backend(backend, reason="calibration_invalid")
+                await self.update_robot_status(robot_id, await backend.status())
+                return False
             self.development_complete_objective(seat)
             return applied
         if message.src != "gameEngine":
@@ -177,9 +197,10 @@ class ControllerRuntime:
         reachable = ready = False
         if valid:
             try:
-                status = await self.robots[str(command["robot_id"])]["backend"].status()
+                robot = self.robots[str(command["robot_id"])]
+                status = await robot["backend"].status()
                 reachable = status.reachable is True
-                ready = reachable and status.ready is True and not status.faults
+                ready = reachable and status.ready is True and not status.faults and not robot.get("calibration_fault")
             except Exception:
                 pass
         result = {key: command.get(key) for key in (
@@ -222,6 +243,50 @@ class ControllerRuntime:
         await self._emit("robot.neutralization_result", result)
         return status
 
+    async def apply_drive_trim(self, command):
+        if not isinstance(command, dict):
+            return False
+        robot = self.robots.get(str(command.get("robot_id")))
+        backend = robot["backend"] if robot else None
+        try:
+            deadline = datetime.fromisoformat(command.get("deadline_at", "").replace("Z", "+00:00"))
+            now = datetime.fromisoformat(self._clock().replace("Z", "+00:00"))
+            deadline_valid = deadline > now
+        except (ValueError, TypeError, AttributeError):
+            deadline_valid = False
+
+        status, reason = "rejected", "invalid_correlation"
+        if (deadline_valid and self.connection_epoch and self._valid_robot_command(command)
+                and all(isinstance(command.get(key), str) and command[key]
+                        for key in ("request_id", "calibration_session_id"))):
+            if not backend.supports_drive_calibration:
+                status, reason = "unsupported", "unsupported_backend"
+            elif robot["calibration_fault"]:
+                reason = "calibration_invalid"
+            elif command.get("action") == "clear":
+                backend.drive_trim = None
+                status = "applied"
+            elif command.get("action") == "set":
+                left, right = command.get(LEFT), command.get(RIGHT)
+                previous_left, previous_right, _ = backend.drive_values
+                if valid_sides(left, right) and max(abs(left - previous_left), abs(right - previous_right)) <= 5:
+                    backend.drive_trim = (left, right)
+                    status = "applied"
+                else:
+                    reason = "invalid_trim"
+            else:
+                reason = "invalid_action"
+
+        result = self._neutralization_result(command, status)
+        result["calibration_session_id"] = command.get("calibration_session_id")
+        if backend and backend.supports_drive_calibration:
+            left, right, _ = backend.drive_values
+            result["applied"] = {LEFT: left, RIGHT: right}
+        if status != "applied":
+            result["reason"] = reason
+        await self._emit("robot.drive_trim_result", result)
+        return status == "applied"
+
     def _valid_neutralization(self, command):
         required = ("protocol_version", "game_id", "controller_id", "connection_epoch", "config_revision", "request_id", "robot_id", "reason", "deadline_at")
         return all(command.get(key) for key in required) and self._valid_robot_command(command)
@@ -239,6 +304,9 @@ class ControllerRuntime:
 
     def disconnect(self):
         """Invalidate transport-scoped positive observations."""
+        self._last_operation = None
+        for robot in self.robots.values():
+            robot["backend"].drive_trim = None
         try:
             asyncio.get_running_loop().create_task(
                 self._neutralize_seats(tuple(self.seats), reason="signaling_disconnect")
@@ -279,6 +347,7 @@ class ControllerRuntime:
 
     @staticmethod
     async def _neutralize_backend(backend, *, reason, request_id=None):
+        backend.drive_trim = None
         # Diagnostic context is TCP-specific; preserve other backends' contract.
         if isinstance(backend, TcpRobotBackend):
             return await backend.neutralize(reason=reason, request_id=request_id)
@@ -342,7 +411,7 @@ class ControllerRuntime:
     async def apply_configuration(self, command):
         operation = self._operation_key(command)
         if operation == self._last_operation:
-            await self._emit("controller.configuration_applied", self._ack(command))
+            await self._emit("controller.configuration_applied", self._calibration_ack(command))
             await self.emit_snapshot()
             return True
 
@@ -352,11 +421,30 @@ class ControllerRuntime:
             for robot in config["robots"]:
                 backend = self._backends.create(robot)
                 await backend.apply_configuration(robot["runtime_config"])
+                report = None
+                if "drive_calibration" in robot["runtime_config"]:
+                    block = robot["runtime_config"]["drive_calibration"]
+                    status = "applied"
+                    try:
+                        values = parse_calibration(block)
+                    except ValueError:
+                        status = "invalid"
+                    else:
+                        if backend.supports_drive_calibration:
+                            backend.drive_calibration = values
+                            logging.info("runtime > Robot %s drive calibration applied %s", robot["robot_id"], values)
+                        else:
+                            status = "unsupported"
+                    report = {"robot_id": str(robot["robot_id"]),
+                              "version": block.get("version") if isinstance(block, dict) else None,
+                              "status": status}
                 candidates[str(robot["robot_id"])] = {
                     "robot_id": str(robot["robot_id"]),
                     "seat": robot["seat"],
                     "implementation_kind": robot["implementation_kind"],
                     "backend": backend,
+                    "calibration_report": report,
+                    "calibration_fault": report is not None and report["status"] != "applied",
                 }
         except Exception as error:
             for candidate in candidates.values():
@@ -372,6 +460,10 @@ class ControllerRuntime:
             await asyncio.gather(self._station_task, return_exceptions=True)
             self._station_task = None
 
+        self._enabled_seats.clear()
+        for old in self.robots.values():
+            await old["backend"].stop()
+
         for candidate in candidates.values():
             try:
                 await candidate["backend"].start()
@@ -385,7 +477,6 @@ class ControllerRuntime:
                     "message": str(error),
                 }])
 
-        previous = self.robots
         self.robots = candidates
         self._peers.clear()
         self._gameplay_bindings.clear()
@@ -419,10 +510,7 @@ class ControllerRuntime:
             subscribe_telemetry = getattr(backend, "subscribe_telemetry", None)
             if subscribe_telemetry:
                 subscribe_telemetry(telemetry_observed)
-        for old in previous.values():
-            await old["backend"].stop()
-
-        await self._emit("controller.configuration_applied", self._ack(command))
+        await self._emit("controller.configuration_applied", self._calibration_ack(command))
         logging.info("runtime > Controller %s configuration applied revision=%s", self.controller_id, self.applied_config_revision)
         for robot_id, status in initial_statuses.items():
             await self.update_robot_status(robot_id, status)
@@ -517,7 +605,8 @@ class ControllerRuntime:
             return False
         old = self._observations[robot_id]
         reachable = status.reachable is True
-        ready = reachable and status.ready is True
+        calibration_fault = self.robots[robot_id]["calibration_fault"]
+        ready = reachable and status.ready is True and not calibration_fault
         previous_ready = old["ready"]
         if reachable != old["reachable"]:
             old["reachable"] = reachable
@@ -526,6 +615,11 @@ class ControllerRuntime:
             old["ready"] = ready
             await self._emit_robot("robot.readiness_changed", robot_id, {"ready": ready})
         new_faults = {fault["fault_id"]: fault for fault in status.faults}
+        if calibration_fault:
+            new_faults["drive-calibration"] = {
+                "fault_id": "drive-calibration", "code": "calibration_invalid",
+                "severity": "blocking", "message": "Drive calibration cannot be applied",
+            }
         for fault_id, fault in new_faults.items():
             if fault_id not in old["faults"]:
                 await self._emit_robot("robot.fault_raised", robot_id, {"fault": self._normalize_fault(fault)})
@@ -630,6 +724,17 @@ class ControllerRuntime:
     @staticmethod
     def _operation_key(command):
         return tuple(command.get(key) for key in ("connection_epoch", "request_id", "config_revision", "config_digest"))
+
+    def _calibration_ack(self, command):
+        return {
+            **self._ack(command),
+            "calibration": [robot["calibration_report"] for robot in self.robots.values()
+                            if robot["calibration_report"] is not None],
+            "drive_trim": {"version": 1, "robot_ids": [
+                robot_id for robot_id, robot in self.robots.items()
+                if robot["backend"].supports_drive_calibration and not robot["calibration_fault"]
+            ]},
+        }
 
     @staticmethod
     def _ack(command):

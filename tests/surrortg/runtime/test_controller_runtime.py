@@ -334,3 +334,77 @@ class PlatformFixtureIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0][1]["config_digest"], fixture["digest"])
         self.assertEqual(events[1][0], "controller.status_snapshot")
         self.assertEqual(events[1][1]["robots"][0]["robot_id"], "417")
+
+
+class DriveCalibrationRuntimeTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.events = []
+
+        async def emit(event, payload):
+            self.events.append((event, payload))
+
+        self.runtime = ControllerRuntime("controller-a", emit, clock=lambda: "2026-01-01T00:00:00Z")
+
+    async def asyncTearDown(self):
+        await self.runtime.shutdown()
+
+    def config(self, block, **overrides):
+        return configure_command([
+            {"robot_id": "417", "seat": 1, "implementation_kind": "simulated",
+             "runtime_config": {"drive_calibration": block}},
+            {"robot_id": "418", "seat": 2, "implementation_kind": "simulated",
+             "runtime_config": {}},
+        ], **overrides)
+
+    async def test_invalid_isolated_robot_keeps_transport_and_repeat_report(self):
+        valid = dict(version=1, left_output_percent=96, right_output_percent=100, speed_cap_percent=80)
+        invalid_blocks = [None, [], {}, {"version": 1, "invalid": True},
+                          {**valid, "extra": 0}, {**valid, "version": True}, {**valid, "version": 2},
+                          {**valid, "left_output_percent": 96.0}, {**valid, "speed_cap_percent": "80"},
+                          {**valid, "right_output_percent": 99}, {**valid, "speed_cap_percent": 29}]
+        for index, block in enumerate(invalid_blocks):
+            command = self.config(block, request_id=f"config-{index}")
+            self.assertTrue(await self.runtime.apply_configuration(command))
+            self.assertTrue(await self.runtime.apply_configuration(command))
+            reports = [payload for event, payload in self.events if event == "controller.configuration_applied"]
+            self.assertEqual(reports[-1], reports[-2])
+            self.assertEqual(reports[-1]["calibration"][0]["status"], "invalid")
+            self.assertEqual(reports[-1]["drive_trim"]["robot_ids"], ["418"])
+            backend = self.runtime.robots["417"]["backend"]
+            self.assertTrue((await backend.status()).ready)
+            await self.runtime.update_robot_status("417", await backend.status())
+            status = await self.runtime.local_status()
+            self.assertFalse(status["robots"][0]["ready"])
+            self.assertTrue(status["robots"][1]["ready"])
+            result = await self.runtime.neutralize(neutralize_command(
+                config_revision=command["config_revision"], request_id=f"stop-{index}",
+            ))
+            self.assertEqual(result, "succeeded")
+
+    async def test_live_trim_uses_values_in_force_and_neutralization_clears(self):
+        command = self.config(dict(version=1, left_output_percent=95, right_output_percent=100, speed_cap_percent=80))
+        self.assertTrue(await self.runtime.apply_configuration(command))
+        backend = self.runtime.robots["417"]["backend"]
+        trim = neutralize_command(config_revision=command["config_revision"], action="set",
+                                  calibration_session_id="session", left_output_percent=90,
+                                  right_output_percent=100)
+
+        self.assertFalse(await self.runtime.apply_drive_trim({**trim, "connection_epoch": "stale"}))
+        self.assertFalse(await self.runtime.apply_drive_trim({**trim, "deadline_at": "2025-12-31T23:59:59Z"}))
+        self.assertEqual(backend.drive_values, (95, 100, 80))
+        self.assertTrue(await self.runtime.apply_drive_trim(trim))
+        self.assertIsNone(backend.last_control)
+        self.assertFalse(await self.runtime.apply_drive_trim({**trim, "left_output_percent": 100}))
+        self.assertEqual(self.events[-1][1]["applied"], {"left_output_percent": 90, "right_output_percent": 100})
+        await backend.apply_control({"id": "joystick_main", "command": {"x": 0, "y": 1},
+                                     "drive_calibration": {"speed_cap_percent": 100}})
+        self.assertEqual(backend.calibrated_sides, (72, 80))
+        self.assertEqual(self.runtime.applied_config_revision, command["config_revision"])
+        await self.runtime.neutralize(neutralize_command(config_revision=command["config_revision"]))
+        self.assertEqual(backend.drive_values, (95, 100, 80))
+        self.assertTrue(await self.runtime.apply_drive_trim(trim))
+        self.assertTrue(await self.runtime.apply_drive_trim({**trim, "action": "clear"}))
+        self.assertEqual(backend.drive_values, (95, 100, 80))
+        self.assertTrue(await self.runtime.apply_drive_trim(trim))
+        self.runtime.disconnect()
+        self.assertEqual(backend.drive_values, (95, 100, 80))
