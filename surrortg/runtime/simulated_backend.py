@@ -82,6 +82,7 @@ class SimulatedRobotBackend(Backend):
         self._telemetry_task = asyncio.create_task(self._emit_telemetry())
 
     async def stop(self):
+        self.drive_trim = None
         self._update_charge()
         self.started = False
         task, self._telemetry_task = self._telemetry_task, None
@@ -138,6 +139,7 @@ class SimulatedRobotBackend(Backend):
         return True
 
     async def neutralize(self):
+        self.drive_trim = None
         self.calibrated_sides = (0, 0)
         if not self.started or not self._status.reachable:
             return "rejected"

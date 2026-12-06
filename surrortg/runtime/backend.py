@@ -163,6 +163,7 @@ class TcpRobotBackend(Backend):
         self._monitor_task = asyncio.create_task(self._monitor())
 
     async def stop(self) -> None:
+        self.drive_trim = None
         self._running = False
         task, self._monitor_task = self._monitor_task, None
         if task and task is not asyncio.current_task():
@@ -220,6 +221,7 @@ class TcpRobotBackend(Backend):
         return await self._write(b"".join(frames))
 
     async def neutralize(self, *, reason="direct", request_id=None) -> str:
+        self.drive_trim = None
         if self._endpoint is None or not self._status.ready:
             result = "rejected"
         else:
