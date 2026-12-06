@@ -24,7 +24,14 @@ class DriveCalibrationTest(unittest.TestCase):
                          (96, 100, 80))
 
     def test_calibrated_grid_and_intermediate_frame(self):
-        for calibration in ((75, 100, 30), (100, 75, 30), (75, 100, 100), (100, 75, 100), (96, 100, 80)):
+        cases = {
+            (75, 100, 30): 48,
+            (100, 75, 30): 48,
+            (75, 100, 100): 100,
+            (100, 75, 100): 100,
+            (96, 100, 80): 100,
+        }
+        for calibration, expected_peak in cases.items():
             left_percent, right_percent, cap = calibration
             min_t, max_t, min_s, max_s = 0, 0, 0, 0
             self.assertEqual(calibrated_drive(0, 0, calibration), (0, 0))
@@ -45,5 +52,4 @@ class DriveCalibrationTest(unittest.TestCase):
             # Old throttle and new steering are independent during the first frame.
             peak = max(abs(side) for t in (min_t, max_t) for s in (min_s, max_s)
                        for side in firmware_mix(t, s))
-            self.assertGreaterEqual(peak, cap)
-            self.assertLessEqual(peak, 100)
+            self.assertEqual(peak, expected_peak, calibration)
