@@ -1,30 +1,18 @@
-import inspect
-import os
-import pkgutil
+"""Run SDK test modules with their package context for relative imports."""
+
+import importlib
+import sys
 import unittest
+from pathlib import Path
 
-"""This is a custom runner to find all of the tests in subdirectories
-
-`main.py` is needed because `python -m unittest discover tests` does not
-discover tests from the subdirectories, and this made more sense than
-adding an __init__.py file to all of the test directories for this one
-usecase
-"""
-
-# Add *all* subdirectories to this module's path
-__path__ = [x[0] for x in os.walk(os.path.dirname(__file__))]
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 
 def load_tests(loader, suite, pattern):
-    for imp, modname, _ in pkgutil.walk_packages(__path__):
-        mod = imp.find_module(modname).load_module(modname)
-        for memname, memobj in inspect.getmembers(mod):
-            if inspect.isclass(memobj):
-                if issubclass(memobj, unittest.TestCase):
-                    # print("Found TestCase: {}".format(memobj))
-                    for test in loader.loadTestsFromTestCase(memobj):
-                        # print("  Found Test: {}".format(test))
-                        suite.addTest(test)
+    for path in sorted((ROOT / "tests").rglob(pattern or "test_*.py")):
+        name = ".".join(path.relative_to(ROOT).with_suffix("").parts)
+        suite.addTests(loader.loadTestsFromModule(importlib.import_module(name)))
     return suite
 
 

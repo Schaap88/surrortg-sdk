@@ -1,0 +1,25 @@
+{
+    "projection": {
+        "protocol_version": "2.0",
+        "game_id": "12",
+        "controller_id": "loader-controller-02",
+        "robots": [
+            {
+                "robot_id": "417",
+                "seat": 3,
+                "implementation_kind": "physical",
+                "runtime_config": {
+                    "address": "192.168.0.26",
+                    "drive_calibration": {
+                        "version": 1,
+                        "left_output_percent": 96,
+                        "right_output_percent": 100,
+                        "speed_cap_percent": 80
+                    }
+                }
+            }
+        ]
+    },
+    "canonical_json": "{\"controller_id\":\"loader-controller-02\",\"game_id\":\"12\",\"protocol_version\":\"2.0\",\"robots\":[{\"implementation_kind\":\"physical\",\"robot_id\":\"417\",\"runtime_config\":{\"address\":\"192.168.0.26\",\"drive_calibration\":{\"left_output_percent\":96,\"right_output_percent\":100,\"speed_cap_percent\":80,\"version\":1}},\"seat\":3}]}",
+    "digest": "sha256:871ad71a32cda36dac3033f320f27308eb8d5eaade81199b8428d3d16d9f9d8a"
+}

@@ -5,6 +5,8 @@ import math
 import time
 from copy import deepcopy
 
+from .drive_calibration import DRIVE_INPUTS
+
 from .backend import Backend, BackendStatus
 
 
@@ -16,10 +18,13 @@ class SimulatedRobotBackend(Backend):
     Neutralization retains each input's shape and zeroes every output.
     """
 
+    supports_drive_calibration = True
+
     def __init__(self, robot_id, seat, world=None):
         super().__init__(robot_id, seat)
         self.started = False
         self.neutralized = True
+        self.calibrated_sides = None
         self.last_control = None
         self.outputs = {}
         self.world = world
@@ -77,6 +82,7 @@ class SimulatedRobotBackend(Backend):
         self._telemetry_task = asyncio.create_task(self._emit_telemetry())
 
     async def stop(self):
+        self.drive_trim = None
         self._update_charge()
         self.started = False
         task, self._telemetry_task = self._telemetry_task, None
@@ -117,6 +123,11 @@ class SimulatedRobotBackend(Backend):
             self._neutral(control["command"])
         except ValueError:
             return False
+        command = control["command"]
+        if control["id"] in DRIVE_INPUTS and "x" in command and "y" in command:
+            throttle, steering = self.drive_targets(command["x"], command["y"])
+            self.calibrated_sides = (throttle - steering, throttle + steering)
+            logging.info("runtime > Robot %s calibrated sides=%s", self.robot_id, self.calibrated_sides)
         # A fresh routed command activates outputs after neutralization; ownership
         # is enforced by ControllerRuntime's current peer/seat routing.
         self._update_charge()
@@ -128,6 +139,8 @@ class SimulatedRobotBackend(Backend):
         return True
 
     async def neutralize(self):
+        self.drive_trim = None
+        self.calibrated_sides = (0, 0)
         if not self.started or not self._status.reachable:
             return "rejected"
         self._update_charge()
