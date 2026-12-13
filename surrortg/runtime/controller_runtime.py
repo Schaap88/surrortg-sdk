@@ -268,7 +268,7 @@ class ControllerRuntime:
                 status = "applied"
             elif command.get("action") == "set":
                 left, right = command.get(LEFT), command.get(RIGHT)
-                previous_left, previous_right, _ = backend.drive_values
+                previous_left, previous_right, *_ = backend.drive_values
                 if valid_sides(left, right) and max(abs(left - previous_left), abs(right - previous_right)) <= 5:
                     backend.drive_trim = (left, right)
                     status = "applied"
@@ -280,7 +280,7 @@ class ControllerRuntime:
         result = self._neutralization_result(command, status)
         result["calibration_session_id"] = command.get("calibration_session_id")
         if backend and backend.supports_drive_calibration:
-            left, right, _ = backend.drive_values
+            left, right, *_ = backend.drive_values
             result["applied"] = {LEFT: left, RIGHT: right}
         if status != "applied":
             result["reason"] = reason
