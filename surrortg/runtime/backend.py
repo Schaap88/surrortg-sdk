@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from dataclasses import asdict
 
 from .drive_calibration import (
-    CalibrationCalculationError, DRIVE_INPUTS, IDENTITY, calibrated_drive,
+    CalibrationCalculationError, DRIVE_INPUTS, IDENTITY, STEERING_PERCENT, calibrated_drive,
 )
 
 from surrortg.device_identity import parse_device_identity_payload
@@ -40,7 +40,7 @@ class Backend:
 
     @property
     def drive_values(self):
-        return (*self.drive_trim, self.drive_calibration[2]) if self.drive_trim is not None else self.drive_calibration
+        return (*self.drive_trim, *self.drive_calibration[2:]) if self.drive_trim is not None else self.drive_calibration
 
     def drive_targets(self, x, y):
         try:
@@ -201,7 +201,7 @@ class TcpRobotBackend(Backend):
                         self.robot_id,
                         self.seat,
                         float(command["x"]),
-                        self.MULTIPLIERS["steering"],
+                        self._steering_multiplier(command["y"]),
                         frames[0].hex(),
                         float(command["y"]),
                         self.MULTIPLIERS["throttle"],
@@ -219,6 +219,10 @@ class TcpRobotBackend(Backend):
         except (KeyError, TypeError, ValueError):
             return False
         return await self._write(b"".join(frames))
+
+    def _steering_multiplier(self, y):
+        spot = self.drive_values[3]
+        return (spot - (spot - STEERING_PERCENT) * abs(float(y))) / 100
 
     async def neutralize(self, *, reason="direct", request_id=None) -> str:
         self.drive_trim = None

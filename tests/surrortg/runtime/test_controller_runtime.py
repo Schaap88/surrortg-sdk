@@ -391,7 +391,7 @@ class DriveCalibrationRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(await self.runtime.apply_drive_trim({**trim, "connection_epoch": "stale"}))
         self.assertFalse(await self.runtime.apply_drive_trim({**trim, "deadline_at": "2025-12-31T23:59:59Z"}))
-        self.assertEqual(backend.drive_values, (95, 100, 80))
+        self.assertEqual(backend.drive_values, (95, 100, 80, 20))
         self.assertTrue(await self.runtime.apply_drive_trim(trim))
         self.assertIsNone(backend.last_control)
         self.assertFalse(await self.runtime.apply_drive_trim({**trim, "left_output_percent": 100}))
@@ -401,10 +401,28 @@ class DriveCalibrationRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(backend.calibrated_sides, (72, 80))
         self.assertEqual(self.runtime.applied_config_revision, command["config_revision"])
         await self.runtime.neutralize(neutralize_command(config_revision=command["config_revision"]))
-        self.assertEqual(backend.drive_values, (95, 100, 80))
+        self.assertEqual(backend.drive_values, (95, 100, 80, 20))
         self.assertTrue(await self.runtime.apply_drive_trim(trim))
         self.assertTrue(await self.runtime.apply_drive_trim({**trim, "action": "clear"}))
-        self.assertEqual(backend.drive_values, (95, 100, 80))
+        self.assertEqual(backend.drive_values, (95, 100, 80, 20))
         self.assertTrue(await self.runtime.apply_drive_trim(trim))
         self.runtime.disconnect()
-        self.assertEqual(backend.drive_values, (95, 100, 80))
+        self.assertEqual(backend.drive_values, (95, 100, 80, 20))
+
+    async def test_live_trim_and_neutralization_keep_the_spot_turn_value(self):
+        command = self.config(dict(version=1, left_output_percent=100, right_output_percent=100,
+                                   speed_cap_percent=100, spot_turn_percent=60))
+        self.assertTrue(await self.runtime.apply_configuration(command))
+        backend = self.runtime.robots["417"]["backend"]
+        spin = {"id": "joystick_main", "command": {"x": 1, "y": 0}}
+        await backend.apply_control(spin)
+        self.assertEqual(backend.calibrated_sides, (-60, 60))
+        self.assertTrue(await self.runtime.apply_drive_trim(neutralize_command(
+            config_revision=command["config_revision"], action="set", calibration_session_id="session",
+            left_output_percent=95, right_output_percent=100)))
+        self.assertEqual(backend.drive_values, (95, 100, 100, 60))
+        await backend.apply_control(spin)
+        self.assertEqual(backend.calibrated_sides, (-57, 59))
+        await self.runtime.neutralize(neutralize_command(config_revision=command["config_revision"]))
+        self.assertEqual(backend.calibrated_sides, (0, 0))
+        self.assertEqual(backend.drive_values, (100, 100, 100, 60))
