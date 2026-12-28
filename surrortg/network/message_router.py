@@ -325,7 +325,12 @@ class MultiSeatMessageRouter:
         :param enabled: State to set the routings to
         :type enabled: bool
         """
-        self.seat_statuses[seat].enabled = enabled
+        # After a Controller restart the engine may name a seat before its peer. Such a seat is
+        # already disabled: never enable it, and still stop it when asked.
+        if seat in self.seat_statuses:
+            self.seat_statuses[seat].enabled = enabled
+        elif enabled:
+            logging.warning(f"Not enabling routing for unknown seat {seat}")
         if not enabled:
             self.router.trigger_watchdog_reset(seat)
 
