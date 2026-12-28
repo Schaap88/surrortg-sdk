@@ -30,12 +30,16 @@ class UnknownSeatTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.device.stopped, [2])
         self.assertEqual(self.routes.seat_statuses, {})
 
-    async def test_an_unknown_seat_is_never_enabled(self):
-        await self.routes.handle_message(engine("enableRouting", {"seat": 2}))
+    async def test_enabling_an_unknown_seat_is_still_an_error(self):
+        # The runtime notes an enable on its own, so letting this pass could enable a later peer.
+        with self.assertRaises(KeyError):
+            await self.routes.handle_message(engine("enableRouting", {"seat": 2}))
+        self.assertEqual(self.routes.seat_statuses, {})
+
+    async def test_a_known_seat_is_disabled_and_stopped(self):
         await self.routes.handle_message(
             engine("newPeer", {"id": "player", "seat": 2, "clientType": "player"})
         )
-        self.assertFalse(self.routes.seat_statuses[2].enabled)
         await self.routes.handle_message(engine("enableRouting", {"seat": 2}))
         self.assertTrue(self.routes.seat_statuses[2].enabled)
         await self.routes.handle_message(engine("disableRouting", {"seat": 2}))
